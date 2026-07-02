@@ -1,0 +1,630 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Dashboard Replikasi PostgreSQL</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<style>
+  :root{
+    --bg:#0e1420; --panel:#161f30; --panel2:#1d283c; --line:#2a3752;
+    --txt:#e7edf7; --muted:#8ea0bd; --accent:#4d9fff; --accent2:#7c5cff;
+    --good:#25c281; --warn:#f5a524; --bad:#f5455c; --master:#4d9fff; --replica:#25c281;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;font-family:'Segoe UI',system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--txt);}
+  header{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:16px 24px;background:linear-gradient(90deg,#141c2c,#101725);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:10;flex-wrap:wrap;}
+  header h1{font-size:18px;margin:0;font-weight:600;display:flex;align-items:center;gap:10px}
+  header h1 .dot{width:10px;height:10px;border-radius:50%;background:var(--accent);box-shadow:0 0 10px var(--accent)}
+  .meta{font-size:12px;color:var(--muted);text-align:right;line-height:1.6}
+  .badge{display:inline-flex;align-items:center;gap:6px;padding:5px 12px;border-radius:999px;font-size:12px;font-weight:600}
+  .badge .d{width:8px;height:8px;border-radius:50%}
+  .b-good{background:rgba(37,194,129,.15);color:var(--good)} .b-good .d{background:var(--good)}
+  .b-warn{background:rgba(245,165,36,.15);color:var(--warn)} .b-warn .d{background:var(--warn)}
+  .b-bad{background:rgba(245,69,92,.15);color:var(--bad)} .b-bad .d{background:var(--bad)}
+  .b-unknown{background:rgba(142,160,189,.15);color:var(--muted)} .b-unknown .d{background:var(--muted)}
+  main{padding:22px;max-width:1400px;margin:0 auto}
+  .grid{display:grid;gap:18px}
+  .cols-3{grid-template-columns:repeat(3,1fr)}
+  .cols-2{grid-template-columns:repeat(2,1fr)}
+  @media(max-width:1000px){.cols-3,.cols-2{grid-template-columns:1fr}}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px}
+  .panel h2{font-size:13px;text-transform:uppercase;letter-spacing:.6px;color:var(--muted);margin:0 0 14px;font-weight:600;display:flex;align-items:center;gap:8px}
+  .hint{cursor:help;color:var(--muted);border:1px solid var(--line);width:16px;height:16px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:10px}
+
+  /* Topologi */
+  .topo{display:grid;grid-template-columns:1fr 160px 1fr;align-items:center;gap:8px}
+  @media(max-width:1000px){.topo{grid-template-columns:1fr;gap:16px}}
+  .node{background:var(--panel2);border:1px solid var(--line);border-radius:14px;padding:18px;position:relative}
+  .node.master{border-color:rgba(77,159,255,.5)} .node.replica{border-color:rgba(37,194,129,.5)}
+  .node .role{font-size:11px;font-weight:700;letter-spacing:.5px;text-transform:uppercase}
+  .node.master .role{color:var(--master)} .node.replica .role{color:var(--replica)}
+  .node .host{font-size:15px;font-weight:600;margin:4px 0 12px;word-break:break-all}
+  .node .stat{display:flex;justify-content:space-between;font-size:13px;padding:4px 0;color:var(--muted)}
+  .node .stat b{color:var(--txt);font-weight:600}
+  .node .status-pill{position:absolute;top:14px;right:14px;font-size:10px;padding:3px 9px;border-radius:999px}
+  .online{background:rgba(37,194,129,.15);color:var(--good)}
+  .offline{background:rgba(245,69,92,.15);color:var(--bad)}
+  /* Panah aliran data */
+  .flow{position:relative;height:60px;display:flex;flex-direction:column;align-items:center;justify-content:center}
+  .flow svg{width:100%;height:34px}
+  .flow .lbl{font-size:11px;color:var(--muted);margin-top:2px;text-align:center}
+  .flow .lbl b{color:var(--txt)}
+  .dashmove{stroke-dasharray:6 8;animation:flow 1s linear infinite}
+  @keyframes flow{to{stroke-dashoffset:-14}}
+
+  /* Kartu KPI */
+  .kpi{background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:14px}
+  .kpi .k{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.4px;display:flex;align-items:center;gap:6px}
+  .kpi .v{font-size:26px;font-weight:700;margin-top:6px}
+  .kpi .s{font-size:12px;color:var(--muted);margin-top:2px}
+  .v.good{color:var(--good)} .v.warn{color:var(--warn)} .v.bad{color:var(--bad)}
+
+  table{width:100%;border-collapse:collapse;font-size:12.5px}
+  th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line)}
+  th{color:var(--muted);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.3px}
+  td.mono,.mono{font-family:'Consolas',monospace}
+  .bar{height:6px;background:var(--line);border-radius:4px;overflow:hidden;margin-top:4px}
+  .bar>i{display:block;height:100%;border-radius:4px}
+  .chart-wrap{position:relative;height:200px}
+  .empty{color:var(--muted);font-size:13px;padding:10px 0}
+  .err{color:var(--bad);font-size:12px}
+  details.glossary{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:14px 18px;margin-top:18px}
+  details.glossary summary{cursor:pointer;font-weight:600;font-size:14px}
+  details.glossary dl{margin:12px 0 0;font-size:13px;line-height:1.6}
+  details.glossary dt{color:var(--accent);font-weight:600;margin-top:10px}
+  details.glossary dd{margin:2px 0 0;color:var(--muted)}
+  .tag{font-size:10px;padding:2px 7px;border-radius:6px;background:var(--line);color:var(--muted)}
+  .flash{animation:flash .5s ease}
+  @keyframes flash{0%{background:rgba(77,159,255,.12)}100%{background:transparent}}
+</style>
+</head>
+<body>
+<header>
+  <h1><span class="dot"></span> Dashboard Replikasi PostgreSQL</h1>
+  <div class="meta">
+    <span id="health" class="badge b-unknown"><span class="d"></span> Memuat…</span><br/>
+    <span id="lastUpdate">—</span>
+  </div>
+</header>
+
+<main>
+  <!-- SCENE ALIRAN DATA (kanvas animasi) -->
+  <div class="panel" style="margin-bottom:18px;overflow:hidden">
+    <h2>Aliran Data Replikasi — Live
+      <span class="hint" title="Master menerima semua tulisan lalu mengalirkan perubahan (WAL) ke Replica. Tiap paket cahaya yang bergerak = potongan data WAL (± 32 KB) yang sedang dikirim. Makin deras arusnya, makin banyak data yang mengalir.">?</span>
+    </h2>
+    <canvas id="scene" style="width:100%;height:360px;display:block"></canvas>
+    <div style="display:flex;gap:18px;flex-wrap:wrap;font-size:11.5px;color:var(--muted);margin-top:8px">
+      <span>🔵 = paket WAL (±32 KB) mengalir dari master ke replica</span>
+      <span>💡 kilatan di master = transaksi tulis masuk</span>
+      <span>garis pipa <b style="color:var(--good)">hijau</b> = streaming sehat · <b style="color:var(--warn)">kuning</b> = catchup/lag · <b style="color:var(--bad)">merah</b> = putus</span>
+    </div>
+  </div>
+
+  <!-- KPI REPLIKASI -->
+  <div class="grid cols-3" style="margin-bottom:18px">
+    <div class="kpi">
+      <div class="k">Keterlambatan (waktu)
+        <span class="hint" title="Selisih waktu antara data terakhir di master dan yang sudah diterapkan di replica. Idealnya di bawah 1-2 detik.">?</span></div>
+      <div class="v" id="kpi-lag-sec">—</div>
+      <div class="s">replication lag</div>
+    </div>
+    <div class="kpi">
+      <div class="k">Keterlambatan (ukuran)
+        <span class="hint" title="Berapa banyak byte WAL yang belum diterapkan replica dibanding master. Makin kecil makin baik.">?</span></div>
+      <div class="v" id="kpi-lag-bytes">—</div>
+      <div class="s">WAL belum ter-apply</div>
+    </div>
+    <div class="kpi">
+      <div class="k">Status streaming
+        <span class="hint" title="'streaming' = replica mengikuti master secara real-time. 'catchup' = sedang mengejar ketertinggalan.">?</span></div>
+      <div class="v" id="kpi-stream" style="font-size:20px">—</div>
+      <div class="s" id="kpi-sync">—</div>
+    </div>
+  </div>
+
+  <!-- CHART TREN -->
+  <div class="grid cols-2" style="margin-bottom:18px">
+    <div class="panel">
+      <h2>Transaksi per Detik (TPS)
+        <span class="hint" title="Seberapa banyak transaksi diproses tiap detik. Menunjukkan seberapa sibuk tiap server.">?</span></h2>
+      <div class="chart-wrap"><canvas id="chartTps"></canvas></div>
+    </div>
+    <div class="panel">
+      <h2>Tren Keterlambatan Replikasi
+        <span class="hint" title="Grafik lag dari waktu ke waktu. Lonjakan berarti replica sempat tertinggal — misalnya saat beban tulis tinggi.">?</span></h2>
+      <div class="chart-wrap"><canvas id="chartLag"></canvas></div>
+    </div>
+  </div>
+
+  <!-- DETAIL POSISI WAL -->
+  <div class="panel" style="margin-bottom:18px">
+    <h2>Detail Posisi WAL (rantai replikasi)
+      <span class="hint" title="LSN = Log Sequence Number, penanda posisi di aliran WAL. Urutannya: sent → write → flush → replay. Perbedaan antar tahap menunjukkan di mana keterlambatan terjadi.">?</span></h2>
+    <div id="wal-detail"><div class="empty">Menunggu data dari master…</div></div>
+  </div>
+
+  <!-- PANEL PER SERVER -->
+  <div class="grid cols-2">
+    <div class="panel" id="panel-master-detail">
+      <h2>Detail Server — Master</h2>
+      <div id="master-detail" class="empty">Menunggu data…</div>
+    </div>
+    <div class="panel" id="panel-replica-detail">
+      <h2>Detail Server — Replica</h2>
+      <div id="replica-detail" class="empty">Menunggu data…</div>
+    </div>
+  </div>
+
+  <!-- QUERY AKTIF -->
+  <div class="grid cols-2" style="margin-top:18px">
+    <div class="panel">
+      <h2>Query Sedang Berjalan — Master
+        <span class="hint" title="Query yang aktif berjalan saat ini. Durasi panjang bisa jadi tanda query lambat atau lock.">?</span></h2>
+      <div id="master-queries" class="empty">—</div>
+    </div>
+    <div class="panel">
+      <h2>Query Sedang Berjalan — Replica</h2>
+      <div id="replica-queries" class="empty">—</div>
+    </div>
+  </div>
+
+  <!-- GLOSARIUM -->
+  <details class="glossary">
+    <summary>📘 Glosarium — arti istilah teknis (klik untuk buka)</summary>
+    <dl>
+      <dt>Master / Primary</dt><dd>Server utama. Semua penulisan data (INSERT, UPDATE, DELETE) terjadi di sini.</dd>
+      <dt>Replica / Standby</dt><dd>Server salinan yang mengikuti master. Biasanya read-only, dipakai untuk baca data & cadangan bila master mati.</dd>
+      <dt>WAL (Write-Ahead Log)</dt><dd>Catatan setiap perubahan data di master. WAL inilah yang dikirim ke replica agar datanya sama.</dd>
+      <dt>LSN (Log Sequence Number)</dt><dd>Nomor posisi di dalam WAL. Membandingkan LSN master vs replica memberi tahu seberapa jauh replica tertinggal.</dd>
+      <dt>Replication lag</dt><dd>Ketertinggalan replica dari master, diukur dalam detik (waktu) atau byte (ukuran data). Kecil = sehat.</dd>
+      <dt>sent → write → flush → replay</dt><dd>Tahapan WAL sampai di replica: dikirim, ditulis, disimpan permanen, lalu diterapkan ke database. Selisih tiap tahap menunjukkan sumber keterlambatan.</dd>
+      <dt>streaming / catchup</dt><dd>streaming = mengikuti real-time; catchup = sedang mengejar ketertinggalan (mis. setelah koneksi putus).</dd>
+      <dt>sync_state (async/sync)</dt><dd>async = master tidak menunggu replica saat commit (lebih cepat, risiko kehilangan data kecil bila crash). sync = master menunggu replica menyimpan data.</dd>
+      <dt>TPS (transaksi/detik)</dt><dd>Jumlah transaksi diproses per detik — ukuran kesibukan server.</dd>
+      <dt>Cache hit ratio</dt><dd>Persentase data yang dilayani dari memori (bukan disk). Di atas ~99% umumnya sehat.</dd>
+    </dl>
+  </details>
+</main>
+
+<script>
+const fmt = {
+  bytes(b){ if(b===null||b===undefined) return "—"; if(b<0) b=0;
+    const u=["B","KB","MB","GB","TB"]; let i=0,v=b; while(v>=1024&&i<u.length-1){v/=1024;i++} return v.toFixed(v<10&&i>0?1:0)+" "+u[i]; },
+  num(n,d=0){ return (n===null||n===undefined)?"—":Number(n).toLocaleString("id-ID",{maximumFractionDigits:d}); },
+  sec(s){ if(s===null||s===undefined) return "—"; if(s<1) return (s*1000).toFixed(0)+" ms"; if(s<90) return s.toFixed(1)+" s"; if(s<3600) return (s/60).toFixed(1)+" mnt"; return (s/3600).toFixed(1)+" jam"; },
+  dur(s){ if(s===null||s===undefined) return "—"; if(s<90) return s.toFixed(0)+"s"; if(s<3600) return (s/60).toFixed(0)+"m"; if(s<86400) return (s/3600).toFixed(1)+"j"; return (s/86400).toFixed(1)+"h"; },
+  lsnShort(l){ return l ? l : "—"; }
+};
+
+let cfg = { pollIntervalMs: 3000 };
+const MAXPOINTS = 40;
+const hist = { labels:[], tpsM:[], tpsR:[], lagSec:[], lagBytes:[] };
+
+// ---- Charts ----
+const commonOpts = (yLabel)=>({
+  responsive:true, maintainAspectRatio:false, animation:false,
+  interaction:{intersect:false,mode:"index"},
+  plugins:{legend:{labels:{color:"#8ea0bd",boxWidth:12,font:{size:11}}}},
+  scales:{
+    x:{ticks:{color:"#8ea0bd",maxTicksLimit:6,font:{size:10}},grid:{color:"#1d283c"}},
+    y:{beginAtZero:true,ticks:{color:"#8ea0bd",font:{size:10}},grid:{color:"#1d283c"},title:{display:!!yLabel,text:yLabel,color:"#8ea0bd",font:{size:10}}}
+  }
+});
+const tpsChart = new Chart(document.getElementById("chartTps"),{
+  type:"line",
+  data:{labels:hist.labels,datasets:[
+    {label:"Master",data:hist.tpsM,borderColor:"#4d9fff",backgroundColor:"rgba(77,159,255,.1)",fill:true,tension:.35,pointRadius:0,borderWidth:2},
+    {label:"Replica",data:hist.tpsR,borderColor:"#25c281",backgroundColor:"rgba(37,194,129,.08)",fill:true,tension:.35,pointRadius:0,borderWidth:2}
+  ]}, options:commonOpts("TPS")
+});
+const lagChart = new Chart(document.getElementById("chartLag"),{
+  type:"line",
+  data:{labels:hist.labels,datasets:[
+    {label:"Lag (detik)",data:hist.lagSec,borderColor:"#f5a524",backgroundColor:"rgba(245,165,36,.12)",fill:true,tension:.35,pointRadius:0,borderWidth:2,yAxisID:"y"},
+    {label:"Lag (MB)",data:hist.lagBytes,borderColor:"#7c5cff",backgroundColor:"rgba(124,92,255,.08)",fill:true,tension:.35,pointRadius:0,borderWidth:2,yAxisID:"y1"}
+  ]},
+  options:{...commonOpts(),scales:{
+    x:{ticks:{color:"#8ea0bd",maxTicksLimit:6,font:{size:10}},grid:{color:"#1d283c"}},
+    y:{position:"left",beginAtZero:true,ticks:{color:"#f5a524",font:{size:10}},grid:{color:"#1d283c"},title:{display:true,text:"detik",color:"#f5a524",font:{size:10}}},
+    y1:{position:"right",beginAtZero:true,ticks:{color:"#7c5cff",font:{size:10}},grid:{drawOnChartArea:false},title:{display:true,text:"MB",color:"#7c5cff",font:{size:10}}}
+  }}
+});
+
+function setHealth(h){
+  const el=document.getElementById("health");
+  const map={good:["b-good","Sehat"],warn:["b-warn","Perlu perhatian"],bad:["b-bad","Bermasalah"],unknown:["b-unknown","Tidak diketahui"]};
+  const [cls,txt]=map[h]||map.unknown;
+  el.className="badge "+cls; el.innerHTML=`<span class="d"></span> ${txt}`;
+}
+
+function srvBy(snap,key){ return (snap.servers||[]).find(s=>s.key===key); }
+
+/* ================== KANVAS: adegan aliran data ================== */
+const Scene = (function(){
+  const canvas=document.getElementById("scene");
+  const ctx=canvas.getContext("2d");
+  let W=0,H=0,dpr=1;
+  let particles=[];           // paket WAL yang mengalir
+  let sparks=[];              // kilatan tulis di master
+  let spawnAcc=0, sparkAcc=0;
+  let last=performance.now();
+  let writeFlash=0;
+  const data={
+    ready:false,
+    master:{online:false,role:"master",db:"",ver:"",tps:null,conn:null,connTotal:null,size:null,wal:null},
+    replica:{online:false,role:"replica",db:"",ver:"",tps:null,conn:null,connTotal:null,size:null,wal:null},
+    walBps:null, lagSec:null, lagBytes:null, state:null, sync:null
+  };
+
+  function resize(){
+    dpr=window.devicePixelRatio||1;
+    W=canvas.clientWidth; H=canvas.clientHeight;
+    canvas.width=W*dpr; canvas.height=H*dpr;
+    ctx.setTransform(dpr,0,0,dpr,0,0);
+  }
+  window.addEventListener("resize",resize);
+
+  function pipeColor(){
+    if(!data.master.online||!data.replica.online) return "#f5455c";
+    if(data.state==="streaming") return "#25c281";
+    if(data.state) return "#f5a524";
+    return "#4d9fff";
+  }
+
+  // Gambar database sebagai silinder + label
+  function drawDB(cx, topY, w, h, color, srv, title){
+    const online=srv.online;
+    const rx=w/2, ry=w*0.16;
+    const dim = online?1:0.35;
+    ctx.save();
+    ctx.globalAlpha=dim;
+    // badan
+    const grad=ctx.createLinearGradient(cx-rx,0,cx+rx,0);
+    grad.addColorStop(0, shade(color,-35));
+    grad.addColorStop(0.5, color);
+    grad.addColorStop(1, shade(color,-45));
+    ctx.fillStyle=grad;
+    ctx.beginPath();
+    ctx.moveTo(cx-rx, topY);
+    ctx.lineTo(cx-rx, topY+h);
+    ctx.ellipse(cx, topY+h, rx, ry, 0, Math.PI, 0, true);
+    ctx.lineTo(cx+rx, topY);
+    ctx.closePath();
+    ctx.fill();
+    // garis piringan (disk)
+    ctx.strokeStyle="rgba(255,255,255,.18)";
+    ctx.lineWidth=1;
+    for(let i=1;i<=2;i++){
+      const yy=topY+h*(i/3);
+      ctx.beginPath(); ctx.ellipse(cx,yy,rx,ry,0,0,Math.PI); ctx.stroke();
+    }
+    // tutup atas
+    ctx.fillStyle=shade(color,25);
+    ctx.beginPath(); ctx.ellipse(cx,topY,rx,ry,0,0,Math.PI*2); ctx.fill();
+    ctx.strokeStyle="rgba(255,255,255,.25)"; ctx.beginPath(); ctx.ellipse(cx,topY,rx,ry,0,0,Math.PI*2); ctx.stroke();
+    ctx.restore();
+
+    // glow tulis (khusus master)
+    if(title==="MASTER" && online && writeFlash>0){
+      ctx.save();
+      ctx.globalAlpha=Math.min(0.5,writeFlash);
+      ctx.fillStyle=shade(color,60);
+      ctx.beginPath(); ctx.ellipse(cx,topY,rx,ry,0,0,Math.PI*2); ctx.fill();
+      ctx.restore();
+    }
+
+    // label
+    ctx.textAlign="center";
+    ctx.fillStyle=color;
+    ctx.font="700 12px 'Segoe UI',sans-serif";
+    ctx.fillText(title+(title==="MASTER"?" (PRIMARY)":" (STANDBY)"), cx, topY-ry-24);
+    ctx.fillStyle=online?"#e7edf7":"#8ea0bd";
+    ctx.font="12px 'Segoe UI',sans-serif";
+    ctx.fillText(online? (srv.db||"—")+"  ·  PG "+(srv.ver||"?") : (srv.err?"gagal konek":"offline"), cx, topY-ry-8);
+
+    // statistik di bawah silinder
+    let y=topY+h+ry+18;
+    ctx.font="11px 'Segoe UI',sans-serif";
+    const lines=[
+      ["TPS", srv.tps==null?"—":fmt.num(srv.tps,1)],
+      ["Koneksi", srv.conn==null?"—":srv.conn+"/"+ (srv.connTotal??"?")],
+      ["Ukuran", fmt.bytes(srv.size)],
+      [title==="MASTER"?"WAL":"WAL replay", short(srv.wal)]
+    ];
+    lines.forEach(([k,v])=>{
+      ctx.fillStyle="#8ea0bd"; ctx.textAlign="right"; ctx.fillText(k, cx-4, y);
+      ctx.fillStyle="#e7edf7"; ctx.textAlign="left";  ctx.font="600 11px 'Consolas',monospace"; ctx.fillText(v, cx+8, y);
+      ctx.font="11px 'Segoe UI',sans-serif";
+      y+=17;
+    });
+
+    // status pill
+    ctx.textAlign="center";
+    ctx.fillStyle=online?"#25c281":"#f5455c";
+    ctx.font="700 10px 'Segoe UI',sans-serif";
+    ctx.fillText(online?"● ONLINE":"● OFFLINE", cx, topY-ry-40);
+  }
+
+  function short(l){ return l? String(l) : "—"; }
+  function shade(hex,amt){
+    const c=hex.replace('#',''); let r=parseInt(c.substr(0,2),16),g=parseInt(c.substr(2,2),16),b=parseInt(c.substr(4,2),16);
+    r=Math.max(0,Math.min(255,r+amt)); g=Math.max(0,Math.min(255,g+amt)); b=Math.max(0,Math.min(255,b+amt));
+    return `rgb(${r},${g},${b})`;
+  }
+
+  function layout(){
+    const cy=H*0.44;
+    const dbW=Math.min(120, W*0.16);
+    const dbH=Math.min(120, H*0.34);
+    const mx=Math.max(dbW, W*0.16);
+    const rxp=W-Math.max(dbW, W*0.16);
+    return {cy,dbW,dbH,mx,rxp, pipeY:cy};
+  }
+
+  function frame(now){
+    const dt=Math.min(0.05,(now-last)/1000); last=now;
+    ctx.clearRect(0,0,W,H);
+    if(!data.ready){ requestAnimationFrame(frame); return; }
+    const L=layout();
+    const pipeY = L.cy;
+    const x0=L.mx + L.dbW*0.5 + 6;
+    const x1=L.rxp - L.dbW*0.5 - 6;
+    const col=pipeColor();
+    const streaming = data.master.online && data.replica.online && data.state!=="__broken__";
+    const flowing = data.master.online && data.replica.online && data.state!=="catchup_broken" && (data.state===null || data.state==="streaming" || data.state==="catchup");
+
+    // pipa
+    ctx.strokeStyle="rgba(255,255,255,.06)"; ctx.lineWidth=16; ctx.lineCap="round";
+    ctx.beginPath(); ctx.moveTo(x0,pipeY); ctx.lineTo(x1,pipeY); ctx.stroke();
+    ctx.strokeStyle=col; ctx.globalAlpha=0.35; ctx.lineWidth=3;
+    ctx.beginPath(); ctx.moveTo(x0,pipeY); ctx.lineTo(x1,pipeY); ctx.stroke();
+    ctx.globalAlpha=1;
+
+    // panah arah
+    ctx.fillStyle=col;
+    ctx.beginPath(); ctx.moveTo(x1,pipeY); ctx.lineTo(x1-10,pipeY-6); ctx.lineTo(x1-10,pipeY+6); ctx.closePath(); ctx.fill();
+
+    // spawn paket sesuai throughput WAL
+    let pps=0;
+    if(flowing){
+      if(data.walBps!=null){
+        pps = Math.max(0.4, Math.min(45, data.walBps/(32*1024))); // 1 paket ~ 32KB
+      } else if(data.state==="streaming"||data.state==null){
+        pps = 1.2; // arus baseline halus kalau throughput tak diketahui
+      }
+    }
+    const travel = data.walBps && data.walBps>2*1024*1024 ? 1.1 : 1.9; // detik tempuh
+    spawnAcc += pps*dt;
+    while(spawnAcc>=1){
+      spawnAcc-=1;
+      particles.push({t:0, y:(Math.random()-0.5)*7, spd:1/travel*(0.85+Math.random()*0.3), r:2+Math.random()*2});
+    }
+    // batasi
+    if(particles.length>400) particles.splice(0,particles.length-400);
+
+    // gambar & update paket
+    for(let i=particles.length-1;i>=0;i--){
+      const p=particles[i]; p.t+=p.spd*dt;
+      if(p.t>=1){
+        // percikan sampai di replica
+        sparks.push({x:x1, y:pipeY, life:0.4, max:0.4, at:"replica"});
+        particles.splice(i,1); continue;
+      }
+      const px=x0+(x1-x0)*p.t, py=pipeY+p.y*Math.sin(p.t*Math.PI);
+      const g=ctx.createRadialGradient(px,py,0,px,py,p.r*3);
+      g.addColorStop(0, col); g.addColorStop(1,"rgba(0,0,0,0)");
+      ctx.fillStyle=g; ctx.beginPath(); ctx.arc(px,py,p.r*3,0,Math.PI*2); ctx.fill();
+      ctx.fillStyle="#eaf3ff"; ctx.beginPath(); ctx.arc(px,py,p.r,0,Math.PI*2); ctx.fill();
+    }
+
+    // kilatan tulis di master ~ TPS
+    const tps=data.master.tps||0;
+    if(data.master.online){
+      sparkAcc += Math.min(30, tps)*dt*0.6;
+      if(sparkAcc>=1){ sparkAcc-=1; writeFlash=0.6; }
+    }
+    writeFlash=Math.max(0, writeFlash-dt*1.6);
+
+    // percikan
+    for(let i=sparks.length-1;i>=0;i--){
+      const s=sparks[i]; s.life-=dt;
+      if(s.life<=0){ sparks.splice(i,1); continue; }
+      const a=s.life/s.max;
+      ctx.globalAlpha=a; ctx.strokeStyle=col; ctx.lineWidth=2;
+      ctx.beginPath(); ctx.arc(s.x,s.y,(1-a)*16+4,0,Math.PI*2); ctx.stroke();
+      ctx.globalAlpha=1;
+    }
+
+    // database
+    const topY=L.cy - L.dbH*0.5 - L.dbW*0.16;
+    drawDB(L.mx, topY, L.dbW, L.dbH, "#4d9fff", data.master, "MASTER");
+    drawDB(L.rxp, topY, L.dbW, L.dbH, "#25c281", data.replica, "REPLICA");
+
+    // label throughput di tengah pipa
+    ctx.textAlign="center";
+    ctx.font="700 13px 'Segoe UI',sans-serif";
+    ctx.fillStyle=col;
+    const midx=(x0+x1)/2;
+    const thr = data.walBps!=null? fmt.bytes(data.walBps)+"/s" : (streaming?"streaming":"—");
+    ctx.fillText("▲ "+thr, midx, pipeY-16);
+    ctx.font="11px 'Segoe UI',sans-serif"; ctx.fillStyle="#8ea0bd";
+    const lagTxt = data.lagSec!=null? "keterlambatan "+fmt.sec(Math.max(0,data.lagSec)) : "";
+    const stTxt = data.state? data.state : "";
+    ctx.fillText([stTxt,lagTxt].filter(Boolean).join("  ·  ")||" ", midx, pipeY+26);
+
+    // kalau putus: tulis peringatan
+    if((data.master.online&&data.replica.online) && !data.state && (data.replica.online)){
+      // tak ada info state; biarkan
+    }
+    if(data.master.online && data.replica.online && data.brokenNote){
+      ctx.fillStyle="#f5455c"; ctx.font="700 12px 'Segoe UI',sans-serif";
+      ctx.fillText("⚠ "+data.brokenNote, midx, pipeY+46);
+    }
+
+    requestAnimationFrame(frame);
+  }
+
+  function setData(snap){
+    const m=(snap.servers||[]).find(s=>s.key==="master");
+    const r=(snap.servers||[]).find(s=>s.key==="replica");
+    const rep0=snap.replication?.replicas?.[0];
+    const rs=snap.replicaStatus;
+    data.master={online:!!(m&&m.online),db:m?.db,ver:m?.version,tps:m?.tps,conn:m?.connActive,connTotal:m?.connTotal,size:m?.dbSizeBytes,wal:snap.replication?.currentWalLsn,err:m?.errors?.base};
+    data.replica={online:!!(r&&r.online),db:r?.db,ver:r?.version,tps:r?.tps,conn:r?.connActive,connTotal:r?.connTotal,size:r?.dbSizeBytes,wal:snap.replicaStatus?.replayLsn,err:r?.errors?.base};
+    data.walBps = snap.replication?.walBytesPerSec ?? null;
+    data.lagSec = rs?.lagSeconds ?? rep0?.replayLagSec ?? null;
+    data.lagBytes = rs?.applyLagBytes ?? rep0?.totalLagBytes ?? null;
+    data.state = rep0?.state ?? (rs?.walReceiver?.status ?? null);
+    data.sync = rep0?.syncState ?? null;
+    data.brokenNote = (m&&m.online&&(!snap.replication?.replicas||!snap.replication.replicas.length))? "master tidak melihat replica terhubung" : null;
+    data.ready=true;
+  }
+
+  resize();
+  requestAnimationFrame(frame);
+  return { setData };
+})();
+
+function renderServerDetail(elId, srv){
+  const el=document.getElementById(elId);
+  if(!srv){ el.className="empty"; el.textContent="Server belum dikonfigurasi di .env"; return; }
+  if(!srv.online){ el.className=""; el.innerHTML=`<div class="err">⚠ Tidak bisa konek: ${srv.errors?.base||"unknown"}</div>`; return; }
+  el.className="";
+  const connPct = srv.maxConn? Math.min(100,(srv.connTotal/srv.maxConn)*100):0;
+  const cache = srv.cacheHitRatio;
+  let rows=`
+    <div class="grid cols-2" style="gap:10px">
+      <div class="kpi"><div class="k">Peran</div><div class="v" style="font-size:16px;color:${srv.role==='master'?'#4d9fff':'#25c281'}">${srv.role==='master'?'MASTER':'REPLICA'}</div></div>
+      <div class="kpi"><div class="k">Uptime</div><div class="v" style="font-size:16px">${fmt.dur(srv.uptimeSec)}</div></div>
+      <div class="kpi"><div class="k">Cache hit ratio</div><div class="v ${cache!=null&&cache<95?'warn':'good'}" style="font-size:16px">${cache==null?'—':cache.toFixed(2)+'%'}</div></div>
+      <div class="kpi"><div class="k">Ukuran DB</div><div class="v" style="font-size:16px">${fmt.bytes(srv.dbSizeBytes)}</div></div>
+    </div>
+    <div style="margin-top:12px;font-size:12px;color:var(--muted)">Koneksi: <b style="color:var(--txt)">${srv.connTotal}</b> / ${srv.maxConn||'?'} maks
+      &nbsp;·&nbsp; aktif ${srv.connActive} · idle ${srv.connIdle}${srv.connWaiting?` · menunggu ${srv.connWaiting}`:''}
+      <div class="bar"><i style="width:${connPct}%;background:${connPct>85?'#f5455c':connPct>60?'#f5a524':'#4d9fff'}"></i></div>
+    </div>`;
+
+  if(srv.rowActivity){
+    const a=srv.rowActivity;
+    rows+=`<div style="margin-top:12px;font-size:12px;color:var(--muted)">Aktivitas baris (kumulatif):
+      insert <b style="color:var(--txt)">${fmt.num(a.inserted)}</b> · update <b style="color:var(--txt)">${fmt.num(a.updated)}</b> · delete <b style="color:var(--txt)">${fmt.num(a.deleted)}</b></div>`;
+  }
+
+  if(srv.topTables && srv.topTables.length){
+    rows+=`<h2 style="margin-top:16px">Tabel Terbesar</h2><table><thead><tr><th>Tabel</th><th style="text-align:right">Ukuran</th><th style="text-align:right">Baris</th></tr></thead><tbody>`;
+    const max=Math.max(...srv.topTables.map(t=>t.totalBytes||0),1);
+    srv.topTables.forEach(t=>{
+      rows+=`<tr><td class="mono">${t.name}</td><td style="text-align:right">${fmt.bytes(t.totalBytes)}<div class="bar"><i style="width:${(t.totalBytes/max*100).toFixed(0)}%;background:var(--accent2)"></i></div></td><td style="text-align:right">${fmt.num(t.liveRows)}</td></tr>`;
+    });
+    rows+=`</tbody></table>`;
+  } else if(!srv.errors?.tables){
+    rows+=`<div class="empty" style="margin-top:12px">Belum ada tabel user.</div>`;
+  }
+  el.innerHTML=rows;
+}
+
+function renderQueries(elId, srv){
+  const el=document.getElementById(elId);
+  if(!srv||!srv.online){ el.className="empty"; el.textContent="—"; return; }
+  const qs=srv.activeQueries||[];
+  if(!qs.length){ el.className="empty"; el.textContent="Tidak ada query aktif saat ini."; return; }
+  el.className="";
+  let h=`<table><thead><tr><th>PID</th><th>User</th><th>Durasi</th><th>Query</th></tr></thead><tbody>`;
+  qs.forEach(x=>{
+    const slow=x.durSec>5;
+    h+=`<tr><td class="mono">${x.pid}</td><td>${x.usr||'—'}</td><td class="${slow?'err':''}">${fmt.sec(x.durSec)}</td><td class="mono" style="color:var(--muted)">${(x.query||'').replace(/</g,'&lt;')}</td></tr>`;
+  });
+  el.innerHTML=h+`</tbody></table>`;
+}
+
+function renderWalDetail(snap){
+  const el=document.getElementById("wal-detail");
+  const repl=snap.replication;
+  if(!repl){ el.innerHTML=`<div class="empty">Master belum terhubung.</div>`; return; }
+  if(repl.error){ el.innerHTML=`<div class="err">⚠ ${repl.error}</div>`; return; }
+  if(!repl.replicas || !repl.replicas.length){
+    el.innerHTML=`<div class="err">⚠ Master tidak melihat ada replica yang terhubung (pg_stat_replication kosong). Cek koneksi streaming / hak akses.</div>`; return;
+  }
+  let h=`<div style="font-size:12px;color:var(--muted);margin-bottom:10px">WAL master saat ini: <b class="mono" style="color:var(--txt)">${fmt.lsnShort(repl.currentWalLsn)}</b></div>`;
+  h+=`<table><thead><tr><th>Replica</th><th>State</th><th>Sync</th><th>Sent</th><th>Write</th><th>Flush</th><th>Replay</th><th style="text-align:right">Lag total</th><th style="text-align:right">Lag replay</th></tr></thead><tbody>`;
+  repl.replicas.forEach(r=>{
+    const lagWarn=(r.totalLagBytes||0)>5*1024*1024;
+    h+=`<tr>
+      <td>${r.clientAddr||r.app||'—'}</td>
+      <td><span class="tag" style="color:${r.state==='streaming'?'#25c281':'#f5a524'}">${r.state||'—'}</span></td>
+      <td>${r.syncState||'—'}</td>
+      <td class="mono">${fmt.lsnShort(r.sentLsn)}</td>
+      <td class="mono">${fmt.lsnShort(r.writeLsn)}</td>
+      <td class="mono">${fmt.lsnShort(r.flushLsn)}</td>
+      <td class="mono">${fmt.lsnShort(r.replayLsn)}</td>
+      <td style="text-align:right" class="${lagWarn?'err':''}">${fmt.bytes(r.totalLagBytes)}</td>
+      <td style="text-align:right">${r.replayLagSec!=null?fmt.sec(r.replayLagSec):'—'}</td>
+    </tr>`;
+  });
+  el.innerHTML=h+`</tbody></table>`;
+}
+
+function pushHistory(snap){
+  const m=srvBy(snap,"master"), r=srvBy(snap,"replica");
+  const t=new Date(snap.ts).toLocaleTimeString("id-ID",{hour:"2-digit",minute:"2-digit",second:"2-digit"});
+  hist.labels.push(t);
+  hist.tpsM.push(m&&m.tps!=null?+m.tps.toFixed(1):null);
+  hist.tpsR.push(r&&r.tps!=null?+r.tps.toFixed(1):null);
+  let lagSec=snap.replicaStatus?.lagSeconds;
+  if(lagSec==null && snap.replication?.replicas?.length) lagSec=snap.replication.replicas[0].replayLagSec;
+  hist.lagSec.push(lagSec!=null?+Math.max(0,lagSec).toFixed(2):null);
+  let lagBytes=snap.replicaStatus?.applyLagBytes;
+  if(lagBytes==null && snap.replication?.replicas?.length) lagBytes=snap.replication.replicas[0].totalLagBytes;
+  hist.lagBytes.push(lagBytes!=null?+(Math.max(0,lagBytes)/1048576).toFixed(2):null);
+  while(hist.labels.length>MAXPOINTS){ hist.labels.shift();hist.tpsM.shift();hist.tpsR.shift();hist.lagSec.shift();hist.lagBytes.shift(); }
+  tpsChart.update(); lagChart.update();
+}
+
+function renderKPIs(snap){
+  const rs=snap.replicaStatus;
+  const rep0=snap.replication?.replicas?.[0];
+  let lagSec = rs?.lagSeconds; if(lagSec==null) lagSec=rep0?.replayLagSec;
+  let lagBytes = rs?.applyLagBytes; if(lagBytes==null) lagBytes=rep0?.totalLagBytes;
+  const state = rep0?.state || (rs?.walReceiver?.status) || (rs?rs.inRecovery?'in recovery':'—':'—');
+  const sync = rep0?.syncState;
+
+  const lsEl=document.getElementById("kpi-lag-sec");
+  if(lagSec==null){ lsEl.textContent="—"; lsEl.className="v"; }
+  else { lsEl.textContent=fmt.sec(Math.max(0,lagSec)); lsEl.className="v "+(lagSec>120?'bad':lagSec>10?'warn':'good'); }
+
+  const lbEl=document.getElementById("kpi-lag-bytes");
+  if(lagBytes==null){ lbEl.textContent="—"; lbEl.className="v"; }
+  else { lbEl.textContent=fmt.bytes(Math.max(0,lagBytes)); lbEl.className="v "+(lagBytes>50*1048576?'bad':lagBytes>5*1048576?'warn':'good'); }
+
+  const stEl=document.getElementById("kpi-stream");
+  stEl.textContent=state||"—";
+  stEl.className="v "+(state==='streaming'?'good':state==='catchup'?'warn':'');
+  document.getElementById("kpi-sync").textContent = sync?`mode: ${sync}`:'—';
+}
+
+async function tick(){
+  try{
+    const res=await fetch("/api/metrics",{cache:"no-store"});
+    const snap=await res.json();
+    if(snap.error) throw new Error(snap.error);
+    setHealth(snap.health);
+    document.getElementById("lastUpdate").textContent = "Update: "+new Date(snap.ts).toLocaleTimeString("id-ID");
+    const m=srvBy(snap,"master"), r=srvBy(snap,"replica");
+    Scene.setData(snap);
+    renderKPIs(snap); renderWalDetail(snap);
+    renderServerDetail("master-detail",m); renderServerDetail("replica-detail",r);
+    renderQueries("master-queries",m); renderQueries("replica-queries",r);
+    pushHistory(snap);
+  }catch(e){
+    setHealth("bad");
+    document.getElementById("lastUpdate").textContent="Gagal ambil data: "+e.message;
+  }
+}
+
+fetch("/api/config").then(r=>r.json()).then(c=>{ cfg=c; start(); }).catch(start);
+function start(){ tick(); setInterval(tick, cfg.pollIntervalMs||3000); }
+</script>
+</body>
+</html>
