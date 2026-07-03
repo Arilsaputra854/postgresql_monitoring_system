@@ -116,6 +116,13 @@
     </div>
   </div>
 
+  <!-- AKTIVITAS BACA -->
+  <div class="panel" style="margin-bottom:18px">
+    <h2>Aktivitas Baca — baris dipindai / detik (per DB)
+      <span class="hint" title="Berapa baris yang dipindai tiap detik di master dan tiap replica (tup_returned dari pg_stat_database). Naik = ada aplikasi (mis. Odoo) sedang membaca dari DB itu. Cara paling andal melihat replica mana yang sedang dibaca — query cepat sering tak tertangkap di daftar 'query berjalan'.">?</span></h2>
+    <div class="chart-wrap"><canvas id="chartReads"></canvas></div>
+  </div>
+
   <!-- DETAIL POSISI WAL -->
   <div class="panel" style="margin-bottom:18px">
     <h2>Detail Posisi WAL (semua replica dari sisi master)
@@ -164,10 +171,10 @@ const colorFor = (i)=>REPLICA_COLORS[i % REPLICA_COLORS.length];
 let cfg = { pollIntervalMs: 3000 };
 const MAXPOINTS = 40;
 // histori dinamis: labels + map key→array
-const hist = { labels:[], tps:{}, lag:{} };
+const hist = { labels:[], tps:{}, lag:{}, reads:{} };
 let replicaKeys = [];      // urutan key replica: ['replica1','replica2',...]
 let replicaMeta = {};      // key → {label, colorIdx}
-let tpsChart=null, lagChart=null;
+let tpsChart=null, lagChart=null, readsChart=null;
 let panelsBuilt = "";      // signature kunci untuk deteksi perubahan set server
 
 // ---- util warna ----
@@ -195,12 +202,14 @@ const commonOpts = (yLabel)=>({
 function buildCharts(){
   if(tpsChart){ tpsChart.destroy(); tpsChart=null; }
   if(lagChart){ lagChart.destroy(); lagChart=null; }
+  if(readsChart){ readsChart.destroy(); readsChart=null; }
 
   // reset histori
   hist.labels.length=0;
   hist.tps={ master:[] };
+  hist.reads={ master:[] };
   hist.lag={};
-  replicaKeys.forEach(k=>{ hist.tps[k]=[]; hist.lag[k]=[]; });
+  replicaKeys.forEach(k=>{ hist.tps[k]=[]; hist.reads[k]=[]; hist.lag[k]=[]; });
 
   const tpsDs=[{label:"Master",data:hist.tps.master,borderColor:"#4d9fff",backgroundColor:"rgba(77,159,255,.1)",fill:false,tension:.35,pointRadius:0,borderWidth:2}];
   replicaKeys.forEach(k=>{
@@ -208,6 +217,13 @@ function buildCharts(){
     tpsDs.push({label:replicaMeta[k].label,data:hist.tps[k],borderColor:col,backgroundColor:rgba(col,.08),fill:false,tension:.35,pointRadius:0,borderWidth:2});
   });
   tpsChart=new Chart(document.getElementById("chartTps"),{type:"line",data:{labels:hist.labels,datasets:tpsDs},options:commonOpts("TPS")});
+
+  const readsDs=[{label:"Master",data:hist.reads.master,borderColor:"#4d9fff",backgroundColor:"rgba(77,159,255,.12)",fill:true,tension:.35,pointRadius:0,borderWidth:2}];
+  replicaKeys.forEach(k=>{
+    const col=colorFor(replicaMeta[k].colorIdx);
+    readsDs.push({label:replicaMeta[k].label,data:hist.reads[k],borderColor:col,backgroundColor:rgba(col,.12),fill:true,tension:.35,pointRadius:0,borderWidth:2});
+  });
+  readsChart=new Chart(document.getElementById("chartReads"),{type:"line",data:{labels:hist.labels,datasets:readsDs},options:commonOpts("baris/detik")});
 
   const lagDs=replicaKeys.map(k=>{
     const col=colorFor(replicaMeta[k].colorIdx);
@@ -301,6 +317,7 @@ const Scene = (function(){
     ctx.font="10px 'Segoe UI',sans-serif";
     const lines=[
       ["TPS", srv.tps==null?"—":fmt.num(srv.tps,1)],
+      ["Baca/s", srv.reads==null?"—":fmt.num(srv.reads,0)],
       ["Koneksi", srv.conn==null?"—":srv.conn+"/"+ (srv.connTotal??"?")],
       ["Ukuran", fmt.bytes(srv.size)],
     ];
@@ -319,11 +336,16 @@ const Scene = (function(){
 
     const reps=data.replicas;
     const n=Math.max(1,reps.length);
-    const dbW=Math.max(70, Math.min(120, W*0.14));
-    const dbH=Math.max(70, Math.min(120, H*0.30/Math.min(3,n) + 40));
+    const dbW=Math.max(60, Math.min(120, W*0.14));
+    const dbH=Math.max(60, Math.min(115, (H-150)/Math.max(1,Math.min(3,n)) ));
     const masterCx=Math.max(dbW, W*0.15);
     const repCx=W-Math.max(dbW, W*0.15);
-    const masterCy=H*0.44;
+    // pita vertikal aman: sisakan ruang label di atas & statistik di bawah tiap DB
+    const topPad = 62 + dbW*0.16;                 // ruang label ONLINE/nama/db
+    const botPad = 78;                            // ruang baris statistik
+    const bandTop = topPad + dbH*0.5;             // pusat DB paling atas
+    const bandBot = H - botPad - dbH*0.5;         // pusat DB paling bawah
+    const masterCy=(bandTop+bandBot)/2;
     const masterTopY=masterCy - dbH*0.5 - dbW*0.16;
 
     // titik keluar dari master (kanan)
@@ -332,8 +354,8 @@ const Scene = (function(){
     // gambar pipa + partikel untuk tiap replica
     reps.forEach((rep, idx)=>{
       const key=rep.key;
-      // posisi vertikal replica: sebar merata
-      const repCy = n===1 ? masterCy : (H*0.16 + (H*0.6)*(idx/(n-1)));
+      // posisi vertikal replica: sebar merata di dalam pita aman
+      const repCy = n===1 ? masterCy : (bandTop + (bandBot-bandTop)*(idx/(n-1)));
       const repTopY = repCy - dbH*0.5 - dbW*0.16;
       const x1=repCx - dbW*0.5 - 6;
       const col=pipeColorFor(rep);
@@ -419,7 +441,7 @@ const Scene = (function(){
 
   function setData(snap){
     const m=srvBy(snap,"master");
-    data.master={online:!!(m&&m.online),db:m?.db,ver:m?.version,tps:m?.tps,conn:m?.connActive,connTotal:m?.connTotal,size:m?.dbSizeBytes,err:m?.errors?.base};
+    data.master={online:!!(m&&m.online),db:m?.db,ver:m?.version,tps:m?.tps,reads:m?.rowsReturnedPerSec,conn:m?.connActive,connTotal:m?.connTotal,size:m?.dbSizeBytes,err:m?.errors?.base};
     data.walBps = snap.replication?.walBytesPerSec ?? null;
     data.replicas = replicaKeys.map((key)=>{
       const s=srvBy(snap,key);
@@ -430,7 +452,7 @@ const Scene = (function(){
         key,
         label:(replicaMeta[key]?.label)||key,
         online:!!(s&&s.online),
-        db:s?.db, ver:s?.version, tps:s?.tps, conn:s?.connActive, connTotal:s?.connTotal, size:s?.dbSizeBytes,
+        db:s?.db, ver:s?.version, tps:s?.tps, reads:s?.rowsReturnedPerSec, conn:s?.connActive, connTotal:s?.connTotal, size:s?.dbSizeBytes,
         state: mrow?.state ?? (st?.walReceiver?.status ?? null),
         lagSec: st?.lagSeconds ?? mrow?.replayLagSec ?? null,
       };
@@ -460,10 +482,15 @@ function serverDetailHTML(srv, isMaster, color){
       &nbsp;·&nbsp; aktif ${srv.connActive} · idle ${srv.connIdle}${srv.connWaiting?` · menunggu ${srv.connWaiting}`:''}
       <div class="bar"><i style="width:${connPct}%;background:${connPct>85?'#f5455c':connPct>60?'#f5a524':'#4d9fff'}"></i></div>
     </div>`;
+  rows+=`<div class="grid cols-2" style="gap:10px;margin-top:12px">
+      <div class="kpi"><div class="k">Baca / detik <span class="hint" title="baris dipindai per detik (tup_returned). Naik = ada yang membaca DB ini.">?</span></div><div class="v" style="font-size:16px;color:${color}">${srv.rowsReturnedPerSec==null?'—':fmt.num(srv.rowsReturnedPerSec,0)}</div></div>
+      <div class="kpi"><div class="k">TPS</div><div class="v" style="font-size:16px">${srv.tps==null?'—':fmt.num(srv.tps,1)}</div></div>
+    </div>`;
   if(srv.rowActivity){
     const a=srv.rowActivity;
     rows+=`<div style="margin-top:12px;font-size:12px;color:var(--muted)">Aktivitas baris (kumulatif):
-      insert <b style="color:var(--txt)">${fmt.num(a.inserted)}</b> · update <b style="color:var(--txt)">${fmt.num(a.updated)}</b> · delete <b style="color:var(--txt)">${fmt.num(a.deleted)}</b></div>`;
+      insert <b style="color:var(--txt)">${fmt.num(a.inserted)}</b> · update <b style="color:var(--txt)">${fmt.num(a.updated)}</b> · delete <b style="color:var(--txt)">${fmt.num(a.deleted)}</b>
+      · dipindai <b style="color:var(--txt)">${fmt.num(a.returned)}</b> · fetched <b style="color:var(--txt)">${fmt.num(a.fetched)}</b></div>`;
   }
   if(srv.topTables && srv.topTables.length){
     rows+=`<h2 style="margin-top:16px">Tabel Terbesar</h2><table><thead><tr><th>Tabel</th><th style="text-align:right">Ukuran</th><th style="text-align:right">Baris</th></tr></thead><tbody>`;
@@ -542,18 +569,21 @@ function pushHistory(snap){
   const t=new Date(snap.ts).toLocaleTimeString("id-ID",{hour:"2-digit",minute:"2-digit",second:"2-digit"});
   hist.labels.push(t);
   hist.tps.master.push(m&&m.tps!=null?+m.tps.toFixed(1):null);
+  hist.reads.master.push(m&&m.rowsReturnedPerSec!=null?+m.rowsReturnedPerSec.toFixed(0):null);
   replicaKeys.forEach(k=>{
     const s=srvBy(snap,k), rp=repStatus(snap,k);
     hist.tps[k].push(s&&s.tps!=null?+s.tps.toFixed(1):null);
+    hist.reads[k].push(s&&s.rowsReturnedPerSec!=null?+s.rowsReturnedPerSec.toFixed(0):null);
     let lag=rp?.status?.lagSeconds;
     if(lag==null) lag=rp?.masterRow?.replayLagSec;
     hist.lag[k].push(lag!=null?+Math.max(0,lag).toFixed(2):null);
   });
   while(hist.labels.length>MAXPOINTS){
-    hist.labels.shift(); hist.tps.master.shift();
-    replicaKeys.forEach(k=>{ hist.tps[k].shift(); hist.lag[k].shift(); });
+    hist.labels.shift(); hist.tps.master.shift(); hist.reads.master.shift();
+    replicaKeys.forEach(k=>{ hist.tps[k].shift(); hist.reads[k].shift(); hist.lag[k].shift(); });
   }
   if(tpsChart) tpsChart.update();
+  if(readsChart) readsChart.update();
   if(lagChart) lagChart.update();
 }
 

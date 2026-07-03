@@ -157,11 +157,13 @@ async function getServerMetrics(srv) {
       SELECT
         xact_commit + xact_rollback AS xacts,
         blks_hit, blks_read,
-        tup_inserted, tup_updated, tup_deleted, tup_fetched
+        tup_inserted, tup_updated, tup_deleted, tup_fetched, tup_returned
       FROM pg_stat_database WHERE datname = current_database()
     `);
     const r = rows[0] || {};
     const xacts = toNum(r.xacts);
+    const returned = toNum(r.tup_returned);
+    const fetched = toNum(r.tup_fetched);
     const hit = toNum(r.blks_hit) || 0;
     const read = toNum(r.blks_read) || 0;
     out.cacheHitRatio = hit + read > 0 ? (hit / (hit + read)) * 100 : null;
@@ -169,19 +171,24 @@ async function getServerMetrics(srv) {
       inserted: toNum(r.tup_inserted),
       updated: toNum(r.tup_updated),
       deleted: toNum(r.tup_deleted),
-      fetched: toNum(r.tup_fetched),
+      fetched,
+      returned,
     };
 
     const now = Date.now();
     const prev = lastSnap[srv.key];
-    if (prev && xacts !== null && prev.xacts !== null) {
+    const rate = (cur, key) => {
+      if (!prev || cur == null || prev[key] == null) return null;
       const dt = (now - prev.ts) / 1000;
-      const dx = xacts - prev.xacts;
-      out.tps = dt > 0 && dx >= 0 ? dx / dt : 0;
-    } else {
-      out.tps = null;
-    }
-    lastSnap[srv.key] = { ts: now, xacts };
+      const d = cur - prev[key];
+      return dt > 0 && d >= 0 ? d / dt : 0;
+    };
+    out.tps = rate(xacts, "xacts");
+    // baris yang dipindai (returned) & dikembalikan ke klien (fetched) per detik
+    // proxy aktivitas BACA — penting untuk replica read-only seperti target Odoo
+    out.rowsReturnedPerSec = rate(returned, "returned");
+    out.rowsFetchedPerSec = rate(fetched, "fetched");
+    lastSnap[srv.key] = { ts: now, xacts, returned, fetched };
   } catch (e) {
     out.errors.stats = e.message;
   }
