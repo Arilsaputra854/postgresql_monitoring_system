@@ -12,6 +12,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = process.env.PORT || 3000;
 const USE_SSL = String(process.env.PG_SSL || "false").toLowerCase() === "true";
 const POLL_INTERVAL_MS = Number(process.env.POLL_INTERVAL_MS || 3000);
+const MAX_REPLICAS = Number(process.env.MAX_REPLICAS || 50);
 
 // ---------- Bangun konfigurasi koneksi ----------
 function buildConfig(prefix) {
@@ -31,11 +32,65 @@ function buildConfig(prefix) {
   };
 }
 
+// ---------- Temukan semua replica yang dikonfigurasi ----------
+// Mendukung:
+//   REPLICA_URL / REPLICA_HOST           → replica #1 (legacy, kompatibel mundur)
+//   REPLICA_1_URL ... REPLICA_N_URL      → banyak replica
+//   REPLICA_n_LABEL                       → label khusus (opsional)
+function discoverReplicas() {
+  const found = [];
+  const seen = new Set();
+
+  const push = (prefix) => {
+    if (seen.has(prefix)) return;
+    const cfg = buildConfig(prefix);
+    if (cfg) {
+      seen.add(prefix);
+      found.push({ prefix, cfg });
+    }
+  };
+
+  // legacy tanpa nomor dianggap replica pertama
+  push("REPLICA");
+  for (let i = 1; i <= MAX_REPLICAS; i++) push(`REPLICA_${i}`);
+
+  return found.map((r, idx) => {
+    const n = idx + 1;
+    const label =
+      process.env[`${r.prefix}_LABEL`] ||
+      (found.length === 1 ? "Replica (Standby)" : `Replica ${n} (Standby)`);
+    return { key: `replica${n}`, label, cfg: r.cfg };
+  });
+}
+
 const servers = [];
 const masterCfg = buildConfig("MASTER");
-const replicaCfg = buildConfig("REPLICA");
 if (masterCfg) servers.push({ key: "master", label: "Master (Primary)", pool: new Pool(masterCfg) });
-if (replicaCfg) servers.push({ key: "replica", label: "Replica (Standby)", pool: new Pool(replicaCfg) });
+
+// Ambil host dari config (untuk mencocokkan dengan client_addr di master)
+function hostOf(cfg) {
+  if (!cfg) return null;
+  if (cfg.host) return cfg.host;
+  if (cfg.connectionString) {
+    try {
+      return new URL(cfg.connectionString).hostname || null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+const replicaDefs = discoverReplicas();
+for (const r of replicaDefs) {
+  servers.push({
+    key: r.key,
+    label: r.label,
+    isReplica: true,
+    _host: hostOf(r.cfg),
+    pool: new Pool(r.cfg),
+  });
+}
 
 if (servers.length === 0) {
   console.warn("\n⚠️  Belum ada koneksi terkonfigurasi. Isi MASTER_URL / REPLICA_URL di file .env\n");
@@ -279,6 +334,18 @@ async function getReplicaStatus(pool) {
   return res;
 }
 
+// Cocokkan status sisi-master (pg_stat_replication) dengan satu replica
+// berdasarkan alamat/host koneksinya. Membantu memetakan lag master→replica.
+function matchMasterRow(replication, srv) {
+  if (!replication?.replicas?.length) return null;
+  const host = srv._host;
+  if (!host) return null;
+  return (
+    replication.replicas.find((r) => r.clientAddr && host && r.clientAddr === host) ||
+    null
+  );
+}
+
 // ---------- Kumpulkan seluruh snapshot ----------
 async function collectSnapshot() {
   const snapshot = { ts: new Date().toISOString(), pollIntervalMs: POLL_INTERVAL_MS, servers: [] };
@@ -287,30 +354,55 @@ async function collectSnapshot() {
   snapshot.servers = results;
 
   const masterSrv = servers.find((s) => s.key === "master");
-  const replicaSrv = servers.find((s) => s.key === "replica");
+  const replicaSrvs = servers.filter((s) => s.isReplica);
 
   if (masterSrv) {
     const m = results.find((r) => r.key === "master");
     if (m && m.online) snapshot.replication = await getMasterReplication(masterSrv.pool);
   }
-  if (replicaSrv) {
-    const rep = results.find((r) => r.key === "replica");
-    if (rep && rep.online) snapshot.replicaStatus = await getReplicaStatus(replicaSrv.pool);
-  }
 
-  // Ringkas kesehatan
-  const rep = results.find((r) => r.key === "replica");
+  // Status tiap replica (paralel)
+  const replicaStatuses = await Promise.all(
+    replicaSrvs.map(async (s) => {
+      const r = results.find((x) => x.key === s.key);
+      let status = null;
+      if (r && r.online) status = await getReplicaStatus(s.pool);
+      const masterRow = matchMasterRow(snapshot.replication, s);
+      return {
+        key: s.key,
+        label: s.label,
+        online: !!(r && r.online),
+        status,
+        masterRow,
+      };
+    })
+  );
+  snapshot.replicas = replicaStatuses;
+
+  // Ringkas kesehatan gabungan semua replica
   let health = "unknown";
-  const lagSec = snapshot.replicaStatus?.lagSeconds;
-  const replReplicas = snapshot.replication?.replicas || [];
-  if (servers.length && results.every((r) => r.online)) {
-    if (rep && rep.role !== "replica") health = "warn";
-    else if (replReplicas.length === 0 && masterSrv) health = "warn";
-    else if (lagSec !== null && lagSec !== undefined && lagSec > 120) health = "bad";
-    else if (lagSec !== null && lagSec !== undefined && lagSec > 30) health = "warn";
-    else health = "good";
-  } else if (results.some((r) => !r.online)) {
-    health = "bad";
+  if (servers.length) {
+    if (results.some((r) => !r.online)) {
+      health = "bad";
+    } else {
+      // semua server online
+      let worst = "good";
+      const bump = (lvl) => {
+        const order = { good: 0, warn: 1, bad: 2 };
+        if (order[lvl] > order[worst]) worst = lvl;
+      };
+
+      if (masterSrv && !(snapshot.replication?.replicas || []).length) bump("warn");
+
+      for (const rp of replicaStatuses) {
+        const srvMeta = results.find((r) => r.key === rp.key);
+        if (srvMeta && srvMeta.role !== "replica") bump("warn"); // seharusnya in_recovery
+        const lag = rp.status?.lagSeconds;
+        if (lag != null && lag > 120) bump("bad");
+        else if (lag != null && lag > 30) bump("warn");
+      }
+      health = worst;
+    }
   }
   snapshot.health = health;
 
@@ -333,12 +425,15 @@ app.get("/api/config", (req, res) => {
   res.json({
     pollIntervalMs: POLL_INTERVAL_MS,
     hasMaster: !!masterCfg,
-    hasReplica: !!replicaCfg,
+    replicaCount: replicaDefs.length,
+    replicas: replicaDefs.map((r) => ({ key: r.key, label: r.label })),
   });
 });
 
 app.listen(PORT, () => {
   console.log(`\n✅ Dashboard Replikasi PostgreSQL berjalan di:  http://localhost:${PORT}`);
   console.log(`   Master : ${masterCfg ? "terkonfigurasi" : "BELUM diisi"}`);
-  console.log(`   Replica: ${replicaCfg ? "terkonfigurasi" : "BELUM diisi"}\n`);
+  console.log(`   Replica: ${replicaDefs.length} terkonfigurasi` +
+    (replicaDefs.length ? ` (${replicaDefs.map((r) => r.label).join(", ")})` : ""));
+  console.log("");
 });
